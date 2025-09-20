@@ -1,0 +1,1640 @@
+const express = require('express');
+const { GoogleGenerativeAI } = require('@google/generative-ai');
+const mongoose = require('mongoose');
+const jwt = require('jsonwebtoken');
+const bcrypt = require('bcryptjs');
+const cookieParser = require('cookie-parser');
+const cors = require('cors');
+const morgan = require('morgan');
+const path = require('path');
+const multer = require('multer');
+const pdfParse = require('pdf-parse');
+const fs = require('fs');
+
+const JWT_SECRET = process.env.JWT_SECRET || 'dev_secret_key_change_me';
+const CORS_ORIGIN = process.env.CORS_ORIGIN || process.env.ORIGIN || true;
+const NODE_ENV = process.env.NODE_ENV || 'development';
+const COOKIE_SECURE = String(process.env.COOKIE_SECURE || '').toLowerCase() === 'true' || NODE_ENV === 'production';
+const COOKIE_SAMESITE = process.env.COOKIE_SAMESITE || (COOKIE_SECURE ? 'none' : 'lax');
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY || 'AIzaSyDw5juGWmyFUuEJWqAhnjnEjVesLuONwVM';
+
+// Initialize Gemini AI
+const genAI = new GoogleGenerativeAI(GEMINI_API_KEY);
+
+// Schemas
+const userSchema = new mongoose.Schema({
+	name: { type: String, required: true },
+	email: { type: String, required: true, unique: true },
+	passwordHash: { type: String, required: true },
+	role: { type: String, enum: ['student', 'admin', 'mentor', 'recruiter'], required: true },
+	profile: {
+		department: String,
+		year: String,
+		skills: [String],
+		projects: [{
+			title: String,
+			description: String,
+			technologies: [String],
+			duration: String
+		}],
+		certifications: [String],
+		coverLetter: String,
+		cgpa: Number,
+		phone: String,
+		dateOfBirth: Date,
+		experience: [{
+			company: String,
+			position: String,
+			startDate: Date,
+			endDate: Date,
+			description: String,
+			current: Boolean
+		}],
+		education: [{
+			institution: String,
+			degree: String,
+			field: String,
+			startDate: Date,
+			endDate: Date,
+			cgpa: Number,
+			current: Boolean
+		}],
+		resumeParsed: { type: Boolean, default: false },
+		resumeFile: String
+	}
+}, { timestamps: true });
+
+const jobSchema = new mongoose.Schema({
+	title: { type: String, required: true },
+	company: { type: String, required: true },
+	type: { type: String, default: 'Full-time' },
+	location: String,
+	salary: String,
+	deadline: Date,
+	requirements: [String],
+	description: String,
+	benefits: [String],
+	skills: [String],
+	experience: String,
+	education: String,
+	department: [String],
+	status: { type: String, default: 'Open' },
+	postedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+	applicationCount: { type: Number, default: 0 },
+	views: { type: Number, default: 0 },
+	tags: [String],
+	priority: { type: String, default: 'normal' },
+	contactEmail: String
+}, { timestamps: true });
+
+const applicationSchema = new mongoose.Schema({
+	studentId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+	jobId: { type: mongoose.Schema.Types.ObjectId, ref: 'Job', required: true },
+	status: { type: String, enum: ['Applied', 'Under Review', 'Interview Scheduled', 'Offer Received', 'Rejected'], default: 'Applied' }
+}, { timestamps: true });
+
+const certificateSchema = new mongoose.Schema({
+	studentId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+	title: { type: String, required: true },
+	issuer: { type: String, required: true },
+	issuedAt: { type: Date, required: true },
+	url: String,
+	filePath: String,
+	verificationStatus: { type: String, enum: ['pending', 'verified', 'rejected', 'fake'], default: 'pending' },
+	verifiedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+	verifiedAt: Date,
+	verificationNotes: String
+}, { timestamps: true });
+
+const peerPostSchema = new mongoose.Schema({
+	title: { type: String, required: true },
+	company: { type: String, required: true },
+	description: String,
+	tags: [String],
+	contactInfo: String,
+	tips: String,
+	postedBy: {
+		userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+		name: String,
+		email: String
+	}
+}, { timestamps: true });
+
+const fraudReportSchema = new mongoose.Schema({
+	reportedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+	context: { type: String, enum: ['job_posting', 'application', 'certificate'], required: true },
+	entityId: { type: String, required: true },
+	entityType: { type: String, required: true }, // 'Job', 'Application', 'Certificate'
+	entityTitle: String,
+	entityCompany: String,
+	description: { type: String, required: true },
+	evidenceFiles: [String], // Array of file paths
+	status: { type: String, enum: ['submitted', 'under_review', 'verified', 'rejected'], default: 'submitted' },
+	adminNotes: String,
+	investigationNotes: String,
+	reviewedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+	reviewedAt: Date,
+	notificationsSent: [String] // Array of user IDs who were notified
+}, { timestamps: true });
+
+const User = mongoose.model('User', userSchema);
+const Job = mongoose.model('Job', jobSchema);
+const Application = mongoose.model('Application', applicationSchema);
+const Certificate = mongoose.model('Certificate', certificateSchema);
+const PeerPost = mongoose.model('PeerPost', peerPostSchema);
+const FraudReport = mongoose.model('FraudReport', fraudReportSchema);
+
+
+
+
+
+// Resume parsing function using Gemini AI
+async function parseResumeWithGemini(pdfText) {
+	try {
+		const model = genAI.getGenerativeModel({ model: "gemini-1.5-flash" });
+		
+		const prompt = `
+		Please extract the following information from this resume text and return it as a JSON object:
+		
+		{
+			"name": "Full name",
+			"email": "Email address",
+			"phone": "Phone number",
+			"dateOfBirth": "Date of birth (YYYY-MM-DD format or null if not found)",
+			"cgpa": "CGPA as a number (or null if not found)",
+			"skills": ["skill1", "skill2", "skill3"],
+			"projects": [
+				{
+					"title": "Project title",
+					"description": "Project description",
+					"technologies": ["tech1", "tech2"],
+					"duration": "Project duration"
+				}
+			],
+			"experience": [
+				{
+					"company": "Company name",
+					"position": "Job title",
+					"startDate": "Start date (YYYY-MM-DD format)",
+					"endDate": "End date (YYYY-MM-DD format or null if current)",
+					"description": "Job description",
+					"current": true/false
+				}
+			],
+			"education": [
+				{
+					"institution": "Institution name",
+					"degree": "Degree name",
+					"field": "Field of study",
+					"startDate": "Start date (YYYY-MM-DD format)",
+					"endDate": "End date (YYYY-MM-DD format or null if current)",
+					"cgpa": "CGPA as a number (or null if not found)",
+					"current": true/false
+				}
+			]
+		}
+		
+		Resume text:
+		${pdfText}
+		
+		Please return only the JSON object, no additional text.
+		`;
+		
+		const result = await model.generateContent(prompt);
+		const response = await result.response;
+		const text = response.text();
+		
+		// Clean up the response to extract JSON
+		const jsonMatch = text.match(/\{[\s\S]*\}/);
+		if (jsonMatch) {
+			const parsedData = JSON.parse(jsonMatch[0]);
+			
+			// Validate and clean the data
+			return {
+				name: parsedData.name || null,
+				email: parsedData.email || null,
+				phone: parsedData.phone || null,
+				dateOfBirth: parsedData.dateOfBirth || null,
+				cgpa: parsedData.cgpa || null,
+				skills: Array.isArray(parsedData.skills) ? parsedData.skills : [],
+				projects: Array.isArray(parsedData.projects) ? parsedData.projects : [],
+				experience: Array.isArray(parsedData.experience) ? parsedData.experience : [],
+				education: Array.isArray(parsedData.education) ? parsedData.education : []
+			};
+		}
+		throw new Error('No valid JSON found in response');
+	} catch (error) {
+		console.error('Error parsing resume with Gemini:', error);
+		throw new Error('Failed to parse resume');
+	}
+}
+
+// App
+const app = express();
+
+// Configure multer for file uploads
+const storage = multer.diskStorage({
+	destination: function (req, file, cb) {
+		if (file.fieldname === 'certificateFile') {
+			cb(null, 'uploads/certificates/');
+		} else if (file.fieldname === 'evidenceFiles') {
+			cb(null, 'uploads/fraud-evidence/');
+		} else {
+			cb(null, 'uploads/');
+		}
+	},
+	filename: function (req, file, cb) {
+		const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
+		cb(null, file.fieldname + '-' + uniqueSuffix + path.extname(file.originalname));
+	}
+});
+
+const upload = multer({ 
+	storage: storage,
+	limits: { fileSize: 5 * 1024 * 1024 }, // 5MB limit
+	fileFilter: function (req, file, cb) {
+		const allowedTypes = /jpeg|jpg|png|pdf|doc|docx/;
+		const extname = allowedTypes.test(path.extname(file.originalname).toLowerCase());
+		const mimetype = allowedTypes.test(file.mimetype);
+		if (mimetype && extname) {
+			return cb(null, true);
+		} else {
+			cb(new Error('Only JPEG, PNG, PDF, DOC, and DOCX files are allowed'));
+		}
+	}
+});
+
+app.use(cors({ origin: CORS_ORIGIN, credentials: true }));
+app.use(cookieParser());
+app.use(express.json());
+app.use('/uploads', express.static('uploads'));
+app.use(morgan('dev'));
+app.use('/uploads', express.static('uploads'));
+
+// RBAC helpers
+function requireAuth(req, res, next) {
+	const authHeader = req.headers.authorization;
+	const cookieToken = req.cookies?.token;
+	const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : cookieToken;
+	if (!token) return res.status(401).json({ message: 'Unauthorized' });
+	try {
+		req.user = jwt.verify(token, JWT_SECRET);
+		return next();
+	} catch {
+		return res.status(401).json({ message: 'Invalid token' });
+	}
+}
+
+function requireRole(...roles) {
+	return (req, res, next) => {
+		if (!req.user) return res.status(401).json({ message: 'Unauthorized' });
+		if (!roles.includes(req.user.role)) return res.status(403).json({ message: 'Forbidden' });
+		next();
+	};
+}
+
+// Seed demo users in code (Mongo only)
+async function seedDemoUsers() {
+    // Seed only when the users collection is empty
+    const existing = await User.estimatedDocumentCount();
+    if (existing > 0) return;
+
+    const defaults = [
+        { name: 'Admin User', email: 'admin@demo.com', password: 'demo123', role: 'admin' },
+        { name: 'John Doe', email: 'student@demo.com', password: 'demo123', role: 'student' },
+        { name: 'Anurag', email: 'anurag@demo.com', password: 'demo123', role: 'student' },
+        { name: 'Shreshth', email: 'shreshth@demo.com', password: 'demo123', role: 'student' },
+        { name: 'Kanishk', email: 'kanishk@demo.com', password: 'demo123', role: 'student' },
+        { name: 'Dr. Sarah Wilson', email: 'mentor@demo.com', password: 'demo123', role: 'mentor' },
+        { name: 'Recruiter Name', email: 'recruiter@demo.com', password: 'demo123', role: 'recruiter' }
+    ];
+    await User.insertMany(defaults.map(u => ({
+        name: u.name,
+        email: u.email,
+        passwordHash: bcrypt.hashSync(u.password, 10),
+        role: u.role
+    })));
+}
+
+// Auth
+app.post('/api/auth/login', async (req, res) => {
+	const { email, password } = req.body || {};
+	if (!email || !password) return res.status(400).json({ message: 'email and password required' });
+	const user = await User.findOne({ email });
+	if (!user) return res.status(401).json({ message: 'Invalid credentials' });
+	const ok = bcrypt.compareSync(password, user.passwordHash);
+	if (!ok) return res.status(401).json({ message: 'Invalid credentials' });
+    const token = jwt.sign({ id: user._id, role: user.role, name: user.name, email: user.email }, JWT_SECRET, { expiresIn: '1d' });
+    res.cookie('token', token, { httpOnly: true, sameSite: COOKIE_SAMESITE, secure: COOKIE_SECURE });
+	res.json({ token, user: { id: user._id, name: user.name, email: user.email, role: user.role } });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+	res.clearCookie('token');
+	res.json({ ok: true });
+});
+
+app.get('/api/me', requireAuth, (req, res) => {
+	res.json({ user: req.user });
+});
+
+// Students (admin/mentor)
+app.get('/api/students', requireAuth, requireRole('admin', 'mentor'), async (req, res) => {
+	const students = await User.find({ role: 'student' }).lean();
+	const mapped = students.map((s) => ({
+		id: String(s._id),
+		name: s.name,
+		email: s.email,
+		department: s.profile?.department || 'Unknown',
+		year: s.profile?.year || '',
+		cgpa: s.profile?.cgpa || 0,
+		skills: s.profile?.skills || [],
+		offers: s.profile?.offersCount || 0,
+		applications: s.profile?.applicationsCount || 0
+	}));
+	res.json(mapped);
+});
+
+// Jobs
+app.get('/api/jobs', requireAuth, async (req, res) => {
+	try {
+		const { search, type, location, department, status, page = 1, limit = 10 } = req.query;
+		let query = {};
+		
+		// Build search query
+		if (search) {
+			query.$or = [
+				{ title: { $regex: search, $options: 'i' } },
+				{ company: { $regex: search, $options: 'i' } },
+				{ description: { $regex: search, $options: 'i' } },
+				{ skills: { $in: [new RegExp(search, 'i')] } }
+			];
+		}
+		
+		if (type) query.type = type;
+		if (location) query.location = { $regex: location, $options: 'i' };
+		if (department) query.department = { $in: [new RegExp(department, 'i')] };
+		if (status) query.status = status;
+		
+		// For students, only show open jobs
+		if (req.user.role === 'student') {
+			query.status = 'Open';
+		}
+		
+		const skip = (parseInt(page) - 1) * parseInt(limit);
+		
+		const jobs = await Job.find(query)
+			.populate('postedBy', 'name email')
+			.sort({ priority: -1, createdAt: -1 })
+			.skip(skip)
+			.limit(parseInt(limit))
+			.lean();
+		
+		const total = await Job.countDocuments(query);
+		
+		// Add id alias for frontend
+		const mappedJobs = jobs.map(job => ({
+			...job,
+			id: String(job._id),
+			postedBy: job.postedBy ? {
+				...job.postedBy,
+				id: String(job.postedBy._id)
+			} : null
+		}));
+		
+		res.json({
+			jobs: mappedJobs,
+			pagination: {
+				current: parseInt(page),
+				total: Math.ceil(total / parseInt(limit)),
+				count: total
+			}
+		});
+	} catch (error) {
+		console.error('Error fetching jobs:', error);
+		res.status(500).json({ message: 'Failed to fetch jobs' });
+	}
+});
+
+// Get job statistics (must be before /api/jobs/:id route)
+app.get('/api/jobs/stats', requireAuth, requireRole('admin', 'recruiter'), async (req, res) => {
+	try {
+		let matchQuery = {};
+		
+		if (req.user.role === 'recruiter') {
+			matchQuery = { postedBy: req.user.id };
+		}
+		
+		const stats = await Job.aggregate([
+			{ $match: matchQuery },
+			{ $group: {
+				_id: '$status',
+				count: { $sum: 1 },
+				totalViews: { $sum: '$views' },
+				totalApplications: { $sum: '$applicationCount' }
+			}}
+		]);
+		
+		const result = {
+			total: 0,
+			open: 0,
+			closed: 0,
+			draft: 0,
+			totalViews: 0,
+			totalApplications: 0
+		};
+		
+		stats.forEach(stat => {
+			result.total += stat.count;
+			result.totalViews += stat.totalViews;
+			result.totalApplications += stat.totalApplications;
+			
+			switch (stat._id) {
+				case 'Open':
+					result.open = stat.count;
+					break;
+				case 'Closed':
+					result.closed = stat.count;
+					break;
+				case 'Draft':
+					result.draft = stat.count;
+					break;
+			}
+		});
+		
+		res.json(result);
+	} catch (error) {
+		console.error('Error fetching job stats:', error);
+		res.status(500).json({ message: 'Failed to fetch job statistics' });
+	}
+});
+
+app.get('/api/jobs/:id', requireAuth, async (req, res) => {
+	try {
+		const job = await Job.findById(req.params.id)
+			.populate('postedBy', 'name email')
+			.lean();
+		
+		if (!job) {
+			return res.status(404).json({ message: 'Job not found' });
+		}
+		
+		// Increment view count
+		await Job.findByIdAndUpdate(req.params.id, { $inc: { views: 1 } });
+		
+		res.json({
+			...job,
+			id: String(job._id),
+			postedBy: job.postedBy ? {
+				...job.postedBy,
+				id: String(job.postedBy._id)
+			} : null
+		});
+	} catch (error) {
+		console.error('Error fetching job:', error);
+		res.status(500).json({ message: 'Failed to fetch job' });
+	}
+});
+
+app.post('/api/jobs', requireAuth, requireRole('admin', 'recruiter'), async (req, res) => {
+	try {
+		const jobData = {
+			...req.body,
+			postedBy: req.user.id,
+			applicationCount: 0,
+			views: 0
+		};
+		
+		const job = await Job.create(jobData);
+		
+		// Populate the response
+		const populatedJob = await Job.findById(job._id)
+			.populate('postedBy', 'name email')
+			.lean();
+		
+		res.status(201).json({
+			...populatedJob,
+			id: String(populatedJob._id),
+			postedBy: populatedJob.postedBy ? {
+				...populatedJob.postedBy,
+				id: String(populatedJob.postedBy._id)
+			} : null
+		});
+	} catch (error) {
+		console.error('Error creating job:', error);
+		res.status(400).json({ message: 'Invalid job data' });
+	}
+});
+
+app.put('/api/jobs/:id', requireAuth, requireRole('admin', 'recruiter'), async (req, res) => {
+	try {
+		const job = await Job.findByIdAndUpdate(
+			req.params.id, 
+			req.body, 
+			{ new: true }
+		).populate('postedBy', 'name email');
+		
+		if (!job) {
+			return res.status(404).json({ message: 'Job not found' });
+		}
+		
+		res.json({
+			...job.toObject(),
+			id: String(job._id),
+			postedBy: job.postedBy ? {
+				...job.postedBy.toObject(),
+				id: String(job.postedBy._id)
+			} : null
+		});
+	} catch (error) {
+		console.error('Error updating job:', error);
+		res.status(400).json({ message: 'Update failed' });
+	}
+});
+
+app.delete('/api/jobs/:id', requireAuth, requireRole('admin', 'recruiter'), async (req, res) => {
+	try {
+		const job = await Job.findByIdAndDelete(req.params.id);
+		if (!job) {
+			return res.status(404).json({ message: 'Job not found' });
+		}
+		
+		// Also delete related applications
+		await Application.deleteMany({ jobId: req.params.id });
+		
+		res.json({ ok: true });
+	} catch (error) {
+		console.error('Error deleting job:', error);
+		res.status(500).json({ message: 'Failed to delete job' });
+	}
+});
+
+
+// Opportunities (admin)
+const opportunitySchema = new mongoose.Schema({
+	title: { type: String, required: true },
+	company: { type: String, required: true },
+	type: { type: String, default: 'Internship' },
+	category: String,
+	location: String,
+	duration: String,
+	stipend: String,
+	description: String,
+	requirements: [String],
+	benefits: [String],
+	departments: [String],
+	applicationDeadline: Date,
+	startDate: Date,
+	status: { type: String, default: 'Active' },
+	applications: { type: Number, default: 0 },
+	postedDate: { type: Date, default: Date.now }
+}, { timestamps: true });
+const Opportunity = mongoose.model('Opportunity', opportunitySchema);
+
+app.get('/api/opportunities', requireAuth, requireRole('admin'), async (req, res) => {
+	const list = await Opportunity.find().sort({ createdAt: -1 }).lean();
+	res.json(list);
+});
+app.post('/api/opportunities', requireAuth, requireRole('admin'), async (req, res) => {
+	try { const doc = await Opportunity.create(req.body); return res.status(201).json(doc); } catch { return res.status(400).json({ message: 'Invalid opportunity data' }); }
+});
+app.put('/api/opportunities/:id', requireAuth, requireRole('admin'), async (req, res) => {
+	try { const doc = await Opportunity.findByIdAndUpdate(req.params.id, req.body, { new: true }); return res.json(doc); } catch { return res.status(400).json({ message: 'Update failed' }); }
+});
+app.delete('/api/opportunities/:id', requireAuth, requireRole('admin'), async (req, res) => {
+	await Opportunity.findByIdAndDelete(req.params.id); res.json({ ok: true });
+});
+
+// Applications
+app.get('/api/applications', requireAuth, async (req, res) => {
+	try {
+		let query = {};
+		
+		// Role-based filtering
+		if (req.user.role === 'student') {
+			query = { studentId: req.user.id };
+		} else if (req.user.role === 'recruiter') {
+			// Get applications for jobs posted by this recruiter
+			const recruiterJobs = await Job.find({}).select('_id');
+			query = { jobId: { $in: recruiterJobs.map(j => j._id) } };
+		}
+		// Admin sees all applications
+		
+		const apps = await Application.find(query)
+			.populate('studentId', 'name email profile')
+			.populate('jobId', 'title company location type salary')
+			.sort({ createdAt: -1 })
+			.lean();
+		
+		// Add id alias for frontend
+		const mappedApps = apps.map(app => ({
+			...app,
+			id: String(app._id),
+			studentId: app.studentId ? {
+				...app.studentId,
+				id: String(app.studentId._id)
+			} : null,
+			jobId: app.jobId ? {
+				...app.jobId,
+				id: String(app.jobId._id)
+			} : null
+		}));
+		
+		res.json(mappedApps);
+	} catch (error) {
+		console.error('Error fetching applications:', error);
+		res.status(500).json({ message: 'Failed to fetch applications' });
+	}
+});
+
+app.post('/api/applications', requireAuth, requireRole('student'), async (req, res) => {
+	try {
+		const { jobId } = req.body || {};
+		if (!jobId) return res.status(400).json({ message: 'jobId required' });
+		
+		// Check if job exists and is open
+		const job = await Job.findById(jobId);
+		if (!job) return res.status(404).json({ message: 'Job not found' });
+		if (job.status !== 'Open') return res.status(400).json({ message: 'Job is not accepting applications' });
+		
+		// Check if student already applied
+		const existingApp = await Application.findOne({ studentId: req.user.id, jobId });
+		if (existingApp) return res.status(400).json({ message: 'You have already applied to this job' });
+		
+		const appDoc = await Application.create({ 
+			studentId: req.user.id, 
+			jobId,
+			status: 'Applied'
+		});
+		
+		// Populate the response
+		const populatedApp = await Application.findById(appDoc._id)
+			.populate('studentId', 'name email profile')
+			.populate('jobId', 'title company location type salary')
+			.lean();
+		
+		res.status(201).json({
+			...populatedApp,
+			id: String(populatedApp._id),
+			studentId: populatedApp.studentId ? {
+				...populatedApp.studentId,
+				id: String(populatedApp.studentId._id)
+			} : null,
+			jobId: populatedApp.jobId ? {
+				...populatedApp.jobId,
+				id: String(populatedApp.jobId._id)
+			} : null
+		});
+	} catch (error) {
+		console.error('Error creating application:', error);
+		res.status(500).json({ message: 'Failed to create application' });
+	}
+});
+
+// Update application status (for recruiters and admin)
+app.put('/api/applications/:id/status', requireAuth, requireRole('recruiter', 'admin'), async (req, res) => {
+	try {
+		const { status } = req.body;
+		const validStatuses = ['Applied', 'Under Review', 'Interview Scheduled', 'Offer Received', 'Rejected'];
+		
+		if (!validStatuses.includes(status)) {
+			return res.status(400).json({ message: 'Invalid status' });
+		}
+		
+		const application = await Application.findByIdAndUpdate(
+			req.params.id,
+			{ status },
+			{ new: true }
+		).populate('studentId', 'name email profile')
+		 .populate('jobId', 'title company location type salary');
+		
+		if (!application) {
+			return res.status(404).json({ message: 'Application not found' });
+		}
+		
+		res.json({
+			...application.toObject(),
+			id: String(application._id),
+			studentId: application.studentId ? {
+				...application.studentId.toObject(),
+				id: String(application.studentId._id)
+			} : null,
+			jobId: application.jobId ? {
+				...application.jobId.toObject(),
+				id: String(application.jobId._id)
+			} : null
+		});
+	} catch (error) {
+		console.error('Error updating application status:', error);
+		res.status(500).json({ message: 'Failed to update application status' });
+	}
+});
+
+// Get application statistics
+app.get('/api/applications/stats', requireAuth, async (req, res) => {
+	try {
+		let matchQuery = {};
+		
+		if (req.user.role === 'student') {
+			matchQuery = { studentId: req.user.id };
+		} else if (req.user.role === 'recruiter') {
+			const recruiterJobs = await Job.find({}).select('_id');
+			matchQuery = { jobId: { $in: recruiterJobs.map(j => j._id) } };
+		}
+		
+		const stats = await Application.aggregate([
+			{ $match: matchQuery },
+			{ $group: {
+				_id: '$status',
+				count: { $sum: 1 }
+			}}
+		]);
+		
+		const result = {
+			total: 0,
+			applied: 0,
+			underReview: 0,
+			interviewScheduled: 0,
+			offerReceived: 0,
+			rejected: 0
+		};
+		
+		stats.forEach(stat => {
+			result.total += stat.count;
+			switch (stat._id) {
+				case 'Applied':
+					result.applied = stat.count;
+					break;
+				case 'Under Review':
+					result.underReview = stat.count;
+					break;
+				case 'Interview Scheduled':
+					result.interviewScheduled = stat.count;
+					break;
+				case 'Offer Received':
+					result.offerReceived = stat.count;
+					break;
+				case 'Rejected':
+					result.rejected = stat.count;
+					break;
+			}
+		});
+		
+		res.json(result);
+	} catch (error) {
+		console.error('Error fetching application stats:', error);
+		res.status(500).json({ message: 'Failed to fetch application statistics' });
+	}
+});
+
+// Certificates
+app.get('/api/certificates', requireAuth, async (req, res) => {
+	const query = req.user.role === 'student' ? { studentId: req.user.id } : {};
+	const list = await Certificate.find(query).populate('studentId', 'name email').sort({ createdAt: -1 }).lean();
+	res.json(list);
+});
+app.post('/api/certificates', requireAuth, requireRole('student'), upload.single('certificateFile'), async (req, res) => {
+	try {
+		const { title, issuer, issuedAt } = req.body;
+		
+		if (!req.file) {
+			return res.status(400).json({ message: 'Certificate file is required' });
+		}
+		
+		const filePath = req.file.path;
+		const url = `/uploads/certificates/${req.file.filename}`;
+		
+		const doc = await Certificate.create({
+			studentId: req.user.id,
+			title,
+			issuer,
+			issuedAt: new Date(issuedAt),
+			filePath,
+			url,
+			verificationStatus: 'pending'
+		});
+		
+		// Return with id alias for frontend
+		const json = doc.toJSON();
+		return res.status(201).json({ ...json, id: String(json._id) });
+	} catch (error) {
+		console.error('Certificate upload error:', error);
+		return res.status(400).json({ message: 'Invalid certificate data', error: error.message });
+	}
+});
+
+app.put('/api/certificates/:id/verify', requireAuth, requireRole('admin', 'recruiter'), async (req, res) => {
+	try {
+		const { status, notes } = req.body;
+		if (!['verified', 'rejected', 'fake'].includes(status)) {
+			return res.status(400).json({ message: 'Invalid verification status' });
+		}
+		
+		const certificate = await Certificate.findByIdAndUpdate(
+			req.params.id,
+			{
+				verificationStatus: status,
+				verifiedBy: req.user.id,
+				verifiedAt: new Date(),
+				verificationNotes: notes
+			},
+			{ new: true }
+		);
+		
+		if (!certificate) {
+			return res.status(404).json({ message: 'Certificate not found' });
+		}
+		
+		// Return with id alias for frontend
+		const json = certificate.toJSON();
+		return res.json({ ...json, id: String(json._id) });
+	} catch (error) {
+		console.error('Certificate verification error:', error);
+		return res.status(400).json({ message: 'Verification failed', error: error.message });
+	}
+});
+
+// Peer posts
+app.get('/api/peer-posts', requireAuth, async (req, res) => {
+    const list = await PeerPost.find().sort({ createdAt: -1 }).lean();
+    // include convenient id alias for frontend
+    const mapped = list.map(p => ({ ...p, id: String(p._id) }));
+    res.json(mapped);
+});
+app.post('/api/peer-posts', requireAuth, requireRole('student', 'admin'), async (req, res) => {
+	const body = req.body || {};
+	const post = await PeerPost.create({
+		title: body.title,
+		company: body.company,
+		description: body.description,
+		tags: Array.isArray(body.tags) ? body.tags : [],
+		contactInfo: body.contactInfo,
+		tips: body.tips,
+		postedBy: { userId: req.user.id, name: req.user.name, email: req.user.email }
+	});
+    const json = post.toJSON();
+    res.status(201).json({ ...json, id: String(json._id) });
+});
+app.put('/api/peer-posts/:id', requireAuth, async (req, res) => {
+    const post = await PeerPost.findById(req.params.id);
+    if (!post) return res.status(404).json({ message: 'Not found' });
+    const isOwner = String(post.postedBy?.userId) === String(req.user.id);
+    if (!(isOwner || req.user.role === 'admin')) return res.status(403).json({ message: 'Forbidden' });
+    const body = req.body || {};
+    post.title = body.title ?? post.title;
+    post.company = body.company ?? post.company;
+    post.description = body.description ?? post.description;
+    post.tags = Array.isArray(body.tags) ? body.tags : post.tags;
+    post.contactInfo = body.contactInfo ?? post.contactInfo;
+    post.tips = body.tips ?? post.tips;
+    await post.save();
+    const json = post.toJSON();
+    res.json({ ...json, id: String(json._id) });
+});
+app.delete('/api/peer-posts/:id', requireAuth, async (req, res) => {
+	const post = await PeerPost.findById(req.params.id);
+	if (!post) return res.status(404).json({ message: 'Not found' });
+	const isOwner = String(post.postedBy?.userId) === String(req.user.id);
+	if (!(isOwner || req.user.role === 'admin')) return res.status(403).json({ message: 'Forbidden' });
+	await PeerPost.findByIdAndDelete(req.params.id);
+	res.json({ ok: true });
+});
+
+// Fraud Reports
+app.get('/api/fraud-reports', requireAuth, async (req, res) => {
+	let query = {};
+	
+	// Role-based filtering
+	if (req.user.role === 'student') {
+		query = { reportedBy: req.user.id };
+	} else if (req.user.role === 'mentor') {
+		// Get reports related to mentor's students
+		const students = await User.find({ role: 'student' }).select('_id');
+		query = { reportedBy: { $in: students.map(s => s._id) } };
+	} else if (req.user.role === 'recruiter') {
+		// Get reports related to recruiter's job postings
+		const jobs = await Job.find({}).select('_id');
+		query = { 
+			context: 'job_posting',
+			entityId: { $in: jobs.map(j => String(j._id)) }
+		};
+	}
+	// Admin sees all reports
+	
+	const reports = await FraudReport.find(query)
+		.populate('reportedBy', 'name email role')
+		.populate('reviewedBy', 'name email')
+		.sort({ createdAt: -1 })
+		.lean();
+	
+	res.json(reports);
+});
+
+app.post('/api/fraud-reports', requireAuth, upload.array('evidenceFiles', 5), async (req, res) => {
+	try {
+		const { context, entityId, entityType, entityTitle, entityCompany, description } = req.body;
+		
+		const evidenceFiles = req.files ? req.files.map(file => `/uploads/fraud-evidence/${file.filename}`) : [];
+		
+		const report = await FraudReport.create({
+			reportedBy: req.user.id,
+			context,
+			entityId,
+			entityType,
+			entityTitle,
+			entityCompany,
+			description,
+			evidenceFiles,
+			status: 'submitted'
+		});
+		
+		const populatedReport = await FraudReport.findById(report._id)
+			.populate('reportedBy', 'name email role')
+			.lean();
+		
+		res.status(201).json(populatedReport);
+	} catch (error) {
+		console.error('Fraud report creation error:', error);
+		res.status(400).json({ message: 'Failed to create fraud report', error: error.message });
+	}
+});
+
+app.put('/api/fraud-reports/:id/review', requireAuth, requireRole('admin'), async (req, res) => {
+	try {
+		const { status, adminNotes, investigationNotes } = req.body;
+		
+		if (!['under_review', 'verified', 'rejected'].includes(status)) {
+			return res.status(400).json({ message: 'Invalid status' });
+		}
+		
+		const report = await FraudReport.findByIdAndUpdate(
+			req.params.id,
+			{
+				status,
+				adminNotes,
+				investigationNotes,
+				reviewedBy: req.user.id,
+				reviewedAt: new Date()
+			},
+			{ new: true }
+		).populate('reportedBy', 'name email role')
+		 .populate('reviewedBy', 'name email');
+		
+		if (!report) {
+			return res.status(404).json({ message: 'Fraud report not found' });
+		}
+		
+		// If fraud is verified, send notifications to all students
+		if (status === 'verified') {
+			await sendFraudNotifications(report);
+		}
+		
+		res.json(report);
+	} catch (error) {
+		console.error('Fraud report review error:', error);
+		res.status(400).json({ message: 'Failed to review fraud report', error: error.message });
+	}
+});
+
+// Helper function to send fraud notifications
+async function sendFraudNotifications(report) {
+	try {
+		// Get all students
+		const students = await User.find({ role: 'student' }).select('_id name email');
+		
+		// Update the report with notified users
+		await FraudReport.findByIdAndUpdate(report._id, {
+			notificationsSent: students.map(s => String(s._id))
+		});
+		
+		// In a real application, you would send emails/SMS here
+		console.log(`Fraud notification sent to ${students.length} students for ${report.entityType}: ${report.entityTitle}`);
+	} catch (error) {
+		console.error('Error sending fraud notifications:', error);
+	}
+}
+
+// Notifications (stub)
+app.post('/api/notify', requireAuth, requireRole('admin', 'mentor', 'recruiter'), async (req, res) => {
+	// Integrate Email/SMS gateway here
+	res.json({ ok: true });
+});
+
+// Resume upload and parsing
+app.post('/api/resume/upload', requireAuth, requireRole('student'), upload.single('resume'), async (req, res) => {
+	try {
+		if (!req.file) {
+			return res.status(400).json({ message: 'No file uploaded' });
+		}
+
+		// Parse PDF text
+		const pdfBuffer = fs.readFileSync(req.file.path);
+		const pdfData = await pdfParse(pdfBuffer);
+		const pdfText = pdfData.text;
+
+		// Parse resume with Gemini AI
+		const parsedData = await parseResumeWithGemini(pdfText);
+
+		// Update user profile with parsed data
+		const user = await User.findById(req.user.id);
+		if (!user) {
+			return res.status(404).json({ message: 'User not found' });
+		}
+
+		// Update profile with parsed data
+		user.profile = {
+			...user.profile,
+			name: parsedData.name || user.name,
+			email: parsedData.email || user.email,
+			phone: parsedData.phone || user.profile?.phone,
+			dateOfBirth: parsedData.dateOfBirth ? new Date(parsedData.dateOfBirth) : user.profile?.dateOfBirth,
+			cgpa: parsedData.cgpa || user.profile?.cgpa,
+			skills: Array.isArray(parsedData.skills) ? parsedData.skills : (user.profile?.skills || []),
+			projects: Array.isArray(parsedData.projects) ? parsedData.projects : (user.profile?.projects || []),
+			experience: Array.isArray(parsedData.experience) ? parsedData.experience : (user.profile?.experience || []),
+			education: Array.isArray(parsedData.education) ? parsedData.education : (user.profile?.education || []),
+			resumeParsed: true,
+			resumeFile: req.file.filename
+		};
+
+		await user.save();
+
+		res.json({
+			message: 'Resume uploaded and parsed successfully',
+			parsedData: parsedData,
+			profile: user.profile
+		});
+	} catch (error) {
+		console.error('Resume upload error:', error);
+		res.status(500).json({ message: 'Failed to process resume: ' + error.message });
+	}
+});
+
+// Get user profile
+app.get('/api/profile', requireAuth, async (req, res) => {
+	try {
+		const user = await User.findById(req.user.id).select('-passwordHash');
+		if (!user) {
+			return res.status(404).json({ message: 'User not found' });
+		}
+		res.json({ user });
+	} catch (error) {
+		res.status(500).json({ message: 'Failed to fetch profile' });
+	}
+});
+
+// Update user profile
+app.put('/api/profile', requireAuth, async (req, res) => {
+	try {
+		const user = await User.findById(req.user.id);
+		if (!user) {
+			return res.status(404).json({ message: 'User not found' });
+		}
+
+		const { name, email, phone, dateOfBirth, cgpa, skills, projects, experience, education, department, year } = req.body;
+
+		// Update basic info
+		if (name) user.name = name;
+		if (email) user.email = email;
+
+		// Update profile
+		user.profile = {
+			...user.profile,
+			phone: phone || user.profile?.phone,
+			dateOfBirth: dateOfBirth ? new Date(dateOfBirth) : user.profile?.dateOfBirth,
+			cgpa: cgpa || user.profile?.cgpa,
+			skills: skills || user.profile?.skills || [],
+			projects: projects || user.profile?.projects || [],
+			experience: experience || user.profile?.experience || [],
+			education: education || user.profile?.education || [],
+			department: department || user.profile?.department,
+			year: year || user.profile?.year
+		};
+
+		await user.save();
+		res.json({ message: 'Profile updated successfully', profile: user.profile });
+	} catch (error) {
+		res.status(500).json({ message: 'Failed to update profile' });
+	}
+});
+
+// Fallback function for consistent career guidance
+function generateFallbackGuidance(user, overallScore, overallStatus, skillsCount, projectsCount, experienceCount, cgpa) {
+	const strengths = [];
+	const improvements = [];
+	const careerPaths = [];
+	const nextSteps = [];
+	const skillGaps = [];
+	
+	// Generate strengths based on actual data
+	if (skillsCount >= 5) {
+		strengths.push({
+			title: "Technical Skills",
+			description: `You have ${skillsCount} technical skills listed`,
+			status: "excellent"
+		});
+	} else if (skillsCount >= 3) {
+		strengths.push({
+			title: "Technical Skills",
+			description: `You have ${skillsCount} technical skills listed`,
+			status: "good"
+		});
+	}
+	
+	if (projectsCount >= 3) {
+		strengths.push({
+			title: "Project Experience",
+			description: `You have completed ${projectsCount} projects`,
+			status: "good"
+		});
+	}
+	
+	if (experienceCount >= 1) {
+		strengths.push({
+			title: "Work Experience",
+			description: `You have ${experienceCount} work experience(s)`,
+			status: "good"
+		});
+	}
+	
+	if (cgpa >= 8.0) {
+		strengths.push({
+			title: "Academic Performance",
+			description: `Strong CGPA of ${cgpa}`,
+			status: "excellent"
+		});
+	}
+	
+	strengths.push({
+		title: "Profile Completeness",
+		description: "Your profile has been populated with resume data",
+		status: "good"
+	});
+	
+	// Generate improvements based on gaps
+	if (skillsCount < 5) {
+		improvements.push({
+			title: "Expand Technical Skills",
+			description: "Add more technical skills to your profile",
+			priority: "high",
+			action: "Learn 2-3 new technologies and add them"
+		});
+	}
+	
+	if (projectsCount < 3) {
+		improvements.push({
+			title: "Build More Projects",
+			description: "Create additional projects to showcase your skills",
+			priority: "high",
+			action: "Complete 2-3 more projects in your field"
+		});
+	}
+	
+	if (experienceCount === 0) {
+		improvements.push({
+			title: "Gain Work Experience",
+			description: "Look for internships or freelance opportunities",
+			priority: "high",
+			action: "Apply for internships or start freelancing"
+		});
+	}
+	
+	if (cgpa < 7.0 && cgpa > 0) {
+		improvements.push({
+			title: "Improve Academic Performance",
+			description: "Focus on improving your CGPA",
+			priority: "medium",
+			action: "Study harder and aim for better grades"
+		});
+	}
+	
+	improvements.push({
+		title: "Profile Optimization",
+		description: "Keep your profile updated with latest achievements",
+		priority: "medium",
+		action: "Regularly update your profile with new skills and projects"
+	});
+	
+	// Generate career paths with calculated match percentages
+	careerPaths.push({
+		title: "Software Developer",
+		match: Math.min(95, 60 + (skillsCount * 3) + (projectsCount * 5)),
+		description: "Based on your technical skills and projects"
+	});
+	
+	careerPaths.push({
+		title: "Data Analyst",
+		match: Math.min(90, 50 + (skillsCount * 2) + (projectsCount * 3)),
+		description: "If you have data-related skills and projects"
+	});
+	
+	careerPaths.push({
+		title: "Full Stack Developer",
+		match: Math.min(85, 45 + (skillsCount * 2) + (projectsCount * 4)),
+		description: "For students with web development skills"
+	});
+	
+	// Generate next steps
+	if (skillsCount < 5) {
+		nextSteps.push({
+			action: "Learn 2-3 new technologies",
+			timeline: "1-2 months",
+			priority: "high"
+		});
+	}
+	
+	if (projectsCount < 3) {
+		nextSteps.push({
+			action: "Complete 2 more projects",
+			timeline: "1 month",
+			priority: "high"
+		});
+	}
+	
+	if (experienceCount === 0) {
+		nextSteps.push({
+			action: "Apply for internships",
+			timeline: "2-3 months",
+			priority: "high"
+		});
+	}
+	
+	nextSteps.push(
+		{
+			action: "Update LinkedIn profile",
+			timeline: "1 week",
+			priority: "medium"
+		},
+		{
+			action: "Prepare for technical interviews",
+			timeline: "2 weeks",
+			priority: "medium"
+		}
+	);
+	
+	// Generate skill gaps
+	if (skillsCount < 5) {
+		skillGaps.push({
+			skill: "Additional Programming Languages",
+			importance: "high",
+			resources: ["FreeCodeCamp", "Codecademy", "YouTube tutorials"]
+		});
+	}
+	
+	if (projectsCount < 3) {
+		skillGaps.push({
+			skill: "Project Development",
+			importance: "high",
+			resources: ["GitHub", "Build real-world applications", "Follow tutorials"]
+		});
+	}
+	
+	skillGaps.push(
+		{
+			skill: "System Design",
+			importance: "medium",
+			resources: ["Grokking System Design", "High Scalability blog", "YouTube system design videos"]
+		},
+		{
+			skill: "Data Structures & Algorithms",
+			importance: "high",
+			resources: ["LeetCode", "Cracking the Coding Interview", "GeeksforGeeks"]
+		}
+	);
+	
+	return {
+		overallScore,
+		overallStatus,
+		overallMessage: `Based on your ${skillsCount} skills, ${projectsCount} projects, ${experienceCount} experiences, and ${cgpa > 0 ? 'CGPA of ' + cgpa : 'academic record'}, your profile shows ${overallStatus.toLowerCase()} potential.`,
+		strengths,
+		improvements,
+		careerPaths,
+		nextSteps,
+		interviewTips: [
+			"Practice coding problems on LeetCode or HackerRank",
+			"Prepare STAR method examples for behavioral questions",
+			"Research the company and role before the interview",
+			"Practice explaining your projects clearly",
+			"Prepare questions to ask the interviewer"
+		],
+		skillGaps
+	};
+}
+
+// Career guidance based on profile
+app.get('/api/career-guidance', requireAuth, requireRole('student'), async (req, res) => {
+	try {
+		const user = await User.findById(req.user.id);
+		if (!user || !user.profile) {
+			return res.status(404).json({ message: 'User profile not found' });
+		}
+
+		const model = genAI.getGenerativeModel({ model: "gemini-1.5-flash" });
+		
+		// Calculate objective metrics first
+		const skillsCount = user.profile.skills?.length || 0;
+		const projectsCount = user.profile.projects?.length || 0;
+		const experienceCount = user.profile.experience?.length || 0;
+		const educationCount = user.profile.education?.length || 0;
+		const cgpa = user.profile.cgpa || 0;
+		
+		// Calculate overall score based on objective criteria
+		let baseScore = 0;
+		if (skillsCount >= 10) baseScore += 25;
+		else if (skillsCount >= 5) baseScore += 20;
+		else if (skillsCount >= 3) baseScore += 15;
+		else baseScore += 5;
+		
+		if (projectsCount >= 5) baseScore += 25;
+		else if (projectsCount >= 3) baseScore += 20;
+		else if (projectsCount >= 1) baseScore += 15;
+		else baseScore += 5;
+		
+		if (experienceCount >= 3) baseScore += 25;
+		else if (experienceCount >= 1) baseScore += 20;
+		else baseScore += 10;
+		
+		if (cgpa >= 8.5) baseScore += 25;
+		else if (cgpa >= 7.5) baseScore += 20;
+		else if (cgpa >= 6.5) baseScore += 15;
+		else if (cgpa > 0) baseScore += 10;
+		else baseScore += 5;
+		
+		const overallScore = Math.min(100, baseScore);
+		const overallStatus = overallScore >= 80 ? "Excellent" : overallScore >= 60 ? "Good" : overallScore >= 40 ? "Average" : "Needs Improvement";
+		
+		const prompt = `
+		Analyze this student's profile objectively and provide structured career guidance. Be consistent and factual.
+		
+		PROFILE DATA:
+		- Name: ${user.name}
+		- Department: ${user.profile.department || 'Not specified'}
+		- Year: ${user.profile.year || 'Not specified'}
+		- CGPA: ${cgpa || 'Not specified'}
+		- Skills: ${user.profile.skills?.join(', ') || 'None listed'}
+		- Projects: ${projectsCount} projects
+		- Experience: ${experienceCount} work experiences
+		- Education: ${educationCount} education entries
+		
+		OBJECTIVE SCORING (already calculated):
+		- Overall Score: ${overallScore}/100
+		- Overall Status: ${overallStatus}
+		
+		Based on the ACTUAL profile data above, provide a JSON response with this exact structure:
+		{
+			"overallScore": ${overallScore},
+			"overallStatus": "${overallStatus}",
+			"overallMessage": "Based on your ${skillsCount} skills, ${projectsCount} projects, ${experienceCount} experiences, and ${cgpa > 0 ? 'CGPA of ' + cgpa : 'academic record'}, your profile shows ${overallStatus.toLowerCase()} potential.",
+			"strengths": [
+				${skillsCount >= 5 ? '{"title": "Technical Skills", "description": "You have ' + skillsCount + ' technical skills listed", "status": "excellent"},' : ''}
+				${projectsCount >= 3 ? '{"title": "Project Experience", "description": "You have completed ' + projectsCount + ' projects", "status": "good"},' : ''}
+				${experienceCount >= 1 ? '{"title": "Work Experience", "description": "You have ' + experienceCount + ' work experience(s)", "status": "good"},' : ''}
+				${cgpa >= 8.0 ? '{"title": "Academic Performance", "description": "Strong CGPA of ' + cgpa + '", "status": "excellent"},' : ''}
+				{"title": "Profile Completeness", "description": "Your profile has been populated with resume data", "status": "good"}
+			],
+			"improvements": [
+				${skillsCount < 5 ? '{"title": "Expand Technical Skills", "description": "Add more technical skills to your profile", "priority": "high", "action": "Learn 2-3 new technologies and add them"},' : ''}
+				${projectsCount < 3 ? '{"title": "Build More Projects", "description": "Create additional projects to showcase your skills", "priority": "high", "action": "Complete 2-3 more projects in your field"},' : ''}
+				${experienceCount === 0 ? '{"title": "Gain Work Experience", "description": "Look for internships or freelance opportunities", "priority": "high", "action": "Apply for internships or start freelancing"},' : ''}
+				${cgpa < 7.0 && cgpa > 0 ? '{"title": "Improve Academic Performance", "description": "Focus on improving your CGPA", "priority": "medium", "action": "Study harder and aim for better grades"},' : ''}
+				{"title": "Profile Optimization", "description": "Keep your profile updated with latest achievements", "priority": "medium", "action": "Regularly update your profile with new skills and projects"}
+			],
+			"careerPaths": [
+				{"title": "Software Developer", "match": ${Math.min(95, 60 + (skillsCount * 3) + (projectsCount * 5))}, "description": "Based on your technical skills and projects"},
+				{"title": "Data Analyst", "match": ${Math.min(90, 50 + (skillsCount * 2) + (projectsCount * 3))}, "description": "If you have data-related skills and projects"},
+				{"title": "Full Stack Developer", "match": ${Math.min(85, 45 + (skillsCount * 2) + (projectsCount * 4))}, "description": "For students with web development skills"}
+			],
+			"nextSteps": [
+				${skillsCount < 5 ? '{"action": "Learn 2-3 new technologies", "timeline": "1-2 months", "priority": "high"},' : ''}
+				${projectsCount < 3 ? '{"action": "Complete 2 more projects", "timeline": "1 month", "priority": "high"},' : ''}
+				${experienceCount === 0 ? '{"action": "Apply for internships", "timeline": "2-3 months", "priority": "high"},' : ''}
+				{"action": "Update LinkedIn profile", "timeline": "1 week", "priority": "medium"},
+				{"action": "Prepare for technical interviews", "timeline": "2 weeks", "priority": "medium"}
+			],
+			"interviewTips": [
+				"Practice coding problems on LeetCode or HackerRank",
+				"Prepare STAR method examples for behavioral questions",
+				"Research the company and role before the interview",
+				"Practice explaining your projects clearly",
+				"Prepare questions to ask the interviewer"
+			],
+			"skillGaps": [
+				${skillsCount < 5 ? '{"skill": "Additional Programming Languages", "importance": "high", "resources": ["FreeCodeCamp", "Codecademy", "YouTube tutorials"]},' : ''}
+				${projectsCount < 3 ? '{"skill": "Project Development", "importance": "high", "resources": ["GitHub", "Build real-world applications", "Follow tutorials"]},' : ''}
+				{"skill": "System Design", "importance": "medium", "resources": ["Grokking System Design", "High Scalability blog", "YouTube system design videos"]},
+				{"skill": "Data Structures & Algorithms", "importance": "high", "resources": ["LeetCode", "Cracking the Coding Interview", "GeeksforGeeks"]}
+			]
+		}
+		
+		IMPORTANT: Base your analysis ONLY on the actual data provided. Be objective and consistent.
+		`;
+		
+		// Check if we should use AI or objective analysis only
+		const useAI = process.env.USE_AI_GUIDANCE !== 'false';
+		
+		if (!useAI) {
+			// Use only objective analysis for 100% consistency
+			const guidance = generateFallbackGuidance(user, overallScore, overallStatus, skillsCount, projectsCount, experienceCount, cgpa);
+			res.json({ guidance });
+			return;
+		}
+		
+		const result = await model.generateContent(prompt);
+		const response = await result.response;
+		const text = response.text();
+		
+		// Extract JSON from response
+		const jsonMatch = text.match(/\{[\s\S]*\}/);
+		if (jsonMatch) {
+			try {
+				const guidance = JSON.parse(jsonMatch[0]);
+				res.json({ guidance });
+			} catch (parseError) {
+				// Fallback to objective analysis if JSON parsing fails
+				const fallbackGuidance = generateFallbackGuidance(user, overallScore, overallStatus, skillsCount, projectsCount, experienceCount, cgpa);
+				res.json({ guidance: fallbackGuidance });
+			}
+		} else {
+			// Fallback to objective analysis if no JSON found
+			const fallbackGuidance = generateFallbackGuidance(user, overallScore, overallStatus, skillsCount, projectsCount, experienceCount, cgpa);
+			res.json({ guidance: fallbackGuidance });
+		}
+	} catch (error) {
+		console.error('Career guidance error:', error);
+		res.status(500).json({ message: 'Failed to generate career guidance' });
+	}
+});
+
+// Recommendation (stub)
+app.get('/api/recommendations', requireAuth, requireRole('student'), async (req, res) => {
+	// Use profile & skills to recommend jobs
+	const jobs = await Job.find().limit(10).lean();
+	res.json(jobs);
+});
+
+// Admin Statistics and Analytics
+app.get('/api/admin/stats', requireAuth, requireRole('admin'), async (req, res) => {
+	try {
+		// Get total counts
+		const totalStudents = await User.countDocuments({ role: 'student' });
+		const totalJobs = await Job.countDocuments();
+		const totalApplications = await Application.countDocuments();
+		const totalRecruiters = await User.countDocuments({ role: 'recruiter' });
+		
+		// Get active jobs
+		const activeJobs = await Job.countDocuments({ status: 'Open' });
+		
+		// Get recent applications (last 30 days)
+		const thirtyDaysAgo = new Date();
+		thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
+		const recentApplications = await Application.countDocuments({ 
+			createdAt: { $gte: thirtyDaysAgo } 
+		});
+		
+		// Calculate placement rate
+		const placedStudents = await User.countDocuments({ 
+			role: 'student',
+			'profile.offersCount': { $gt: 0 }
+		});
+		const placementRate = totalStudents > 0 ? Math.round((placedStudents / totalStudents) * 100) : 0;
+		
+		// Get department-wise statistics
+		const departmentStats = await User.aggregate([
+			{ $match: { role: 'student' } },
+			{ $group: {
+				_id: '$profile.department',
+				total: { $sum: 1 },
+				placed: { $sum: { $cond: [{ $gt: ['$profile.offersCount', 0] }, 1, 0] } }
+			}},
+			{ $project: {
+				department: '$_id',
+				total: 1,
+				placed: 1,
+				placementRate: { $multiply: [{ $divide: ['$placed', '$total'] }, 100] }
+			}}
+		]);
+		
+		// Get top recruiters
+		const topRecruiters = await Job.aggregate([
+			{ $group: {
+				_id: '$company',
+				jobCount: { $sum: 1 },
+				applications: { $sum: 1 }
+			}},
+			{ $sort: { jobCount: -1 } },
+			{ $limit: 5 }
+		]);
+		
+		// Get recent activities
+		const recentActivities = await Application.find()
+			.populate('studentId', 'name')
+			.populate('jobId', 'title company')
+			.sort({ createdAt: -1 })
+			.limit(10)
+			.lean();
+		
+		// Get application trends (last 30 days)
+		const applicationTrends = await Application.aggregate([
+			{ $match: { createdAt: { $gte: thirtyDaysAgo } } },
+			{ $group: {
+				_id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } },
+				count: { $sum: 1 }
+			}},
+			{ $sort: { _id: 1 } }
+		]);
+		
+		res.json({
+			overview: {
+				totalStudents,
+				totalJobs,
+				activeJobs,
+				totalApplications,
+				recentApplications,
+				placementRate,
+				totalRecruiters
+			},
+			departmentStats,
+			topRecruiters,
+			recentActivities,
+			applicationTrends
+		});
+	} catch (error) {
+		console.error('Error fetching admin stats:', error);
+		res.status(500).json({ message: 'Failed to fetch admin statistics' });
+	}
+});
+
+// Admin Dashboard Data
+app.get('/api/admin/dashboard', requireAuth, requireRole('admin'), async (req, res) => {
+	try {
+		// Get comprehensive dashboard data
+		const [
+			students,
+			jobs,
+			applications,
+			certificates,
+			fraudReports
+		] = await Promise.all([
+			User.find({ role: 'student' }).select('name email profile createdAt').lean(),
+			Job.find().select('title company status createdAt').lean(),
+			Application.find().populate('studentId', 'name').populate('jobId', 'title company').lean(),
+			Certificate.find().populate('studentId', 'name').lean(),
+			FraudReport.find().populate('reportedBy', 'name').lean()
+		]);
+		
+		// Calculate various metrics
+		const totalStudents = students.length;
+		const totalJobs = jobs.length;
+		const activeJobs = jobs.filter(job => job.status === 'Open').length;
+		const totalApplications = applications.length;
+		const pendingCertificates = certificates.filter(cert => cert.verificationStatus === 'pending').length;
+		const pendingFraudReports = fraudReports.filter(report => report.status === 'submitted').length;
+		
+		// Get recent activities
+		const recentActivities = [
+			...students.slice(0, 3).map(student => ({
+				type: 'student_registered',
+				message: `New student registered: ${student.name}`,
+				timestamp: student.createdAt,
+				icon: 'fas fa-user-plus'
+			})),
+			...jobs.slice(0, 3).map(job => ({
+				type: 'job_posted',
+				message: `New job posted: ${job.title} at ${job.company}`,
+				timestamp: job.createdAt,
+				icon: 'fas fa-briefcase'
+			})),
+			...applications.slice(0, 3).map(app => ({
+				type: 'application_submitted',
+				message: `Application submitted for ${app.jobId?.title || 'Unknown Job'}`,
+				timestamp: app.createdAt,
+				icon: 'fas fa-file-alt'
+			}))
+		].sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp)).slice(0, 10);
+		
+		res.json({
+			stats: {
+				totalStudents,
+				totalJobs,
+				activeJobs,
+				totalApplications,
+				pendingCertificates,
+				pendingFraudReports
+			},
+			recentActivities,
+			students: students.slice(0, 10), // Recent students
+			jobs: jobs.slice(0, 10), // Recent jobs
+			applications: applications.slice(0, 10) // Recent applications
+		});
+	} catch (error) {
+		console.error('Error fetching dashboard data:', error);
+		res.status(500).json({ message: 'Failed to fetch dashboard data' });
+	}
+});
+
+async function startServer() {
+	await seedDemoUsers();
+	return app;
+}
+
+module.exports = { startServer };
